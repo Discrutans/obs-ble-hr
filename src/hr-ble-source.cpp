@@ -72,6 +72,14 @@ struct hr_source {
 	obs_source_t *text_source = nullptr;
 	std::string last_text;
 	uint32_t last_text_color = 0;
+	std::string applied_device_id;
+
+	gs_vertbuffer_t *heart_fill = nullptr;
+	gs_vertbuffer_t *heart_ring = nullptr;
+	float cached_heart_size = -1.0f;
+	float cached_heart_aspect = -1.0f;
+	float cached_outline_width = -1.0f;
+	int cached_heart_style = -1;
 };
 
 static void vec4_from_color(vec4 *out, uint32_t color)
@@ -159,18 +167,24 @@ static void heart_point(float t, float sx, float sy, float *ox, float *oy)
 	*oy = -(13.0f * cosf(t) - 5.0f * cosf(2.0f * t) - 2.0f * cosf(3.0f * t) - cosf(4.0f * t)) * sy;
 }
 
-static void draw_heart_shape(float cx, float cy, float size, float aspect, uint32_t color, float scale)
+static void destroy_heart_buffers(hr_source *ctx)
 {
-	const float s = size * scale;
-	const float sx = s / 32.0f * aspect;
-	const float sy = s / 32.0f;
-	constexpr int kSegments = 64;
+	if (ctx->heart_fill) {
+		gs_vertexbuffer_destroy(ctx->heart_fill);
+		ctx->heart_fill = nullptr;
+	}
+	if (ctx->heart_ring) {
+		gs_vertexbuffer_destroy(ctx->heart_ring);
+		ctx->heart_ring = nullptr;
+	}
+	ctx->cached_heart_style = -1;
+}
 
-	gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
-	gs_eparam_t *color_param = gs_effect_get_param_by_name(solid, "color");
-	vec4 c;
-	vec4_from_color(&c, color);
-	gs_effect_set_vec4(color_param, &c);
+static gs_vertbuffer_t *build_heart_fill(float size, float aspect)
+{
+	const float sx = size / 32.0f * aspect;
+	const float sy = size / 32.0f;
+	constexpr int kSegments = 64;
 
 	gs_render_start(true);
 	for (int i = 0; i < kSegments; ++i) {
@@ -179,45 +193,100 @@ static void draw_heart_shape(float cx, float cy, float size, float aspect, uint3
 		float x0, y0, x1, y1;
 		heart_point(t0, sx, sy, &x0, &y0);
 		heart_point(t1, sx, sy, &x1, &y1);
-		gs_vertex2f(cx, cy);
-		gs_vertex2f(cx + x0, cy + y0);
-		gs_vertex2f(cx + x1, cy + y1);
+		gs_vertex2f(0.0f, 0.0f);
+		gs_vertex2f(x0, y0);
+		gs_vertex2f(x1, y1);
 	}
-	gs_vertbuffer_t *tris = gs_render_save();
-	if (!tris)
-		return;
-
-	while (gs_effect_loop(solid, "Solid")) {
-		gs_load_vertexbuffer(tris);
-		gs_draw(GS_TRIS, 0, 0);
-	}
-
-	gs_vertexbuffer_destroy(tris);
-	gs_load_vertexbuffer(nullptr);
+	return gs_render_save();
 }
 
-static void draw_heart(const hr_source *ctx, float cx, float cy, uint32_t fill_color, float pulse_scale)
+static gs_vertbuffer_t *build_heart_ring(float size, float aspect, float outline_pad)
+{
+	const float outer = 1.0f + outline_pad;
+	const float inner = std::max(0.45f, 1.0f - outline_pad * 0.35f);
+	const float sx_outer = size / 32.0f * aspect * outer;
+	const float sy_outer = size / 32.0f * outer;
+	const float sx_inner = size / 32.0f * aspect * inner;
+	const float sy_inner = size / 32.0f * inner;
+	constexpr int kSegments = 64;
+
+	gs_render_start(true);
+	for (int i = 0; i < kSegments; ++i) {
+		const float t0 = (float)i / (float)kSegments * (float)(2.0 * M_PI);
+		const float t1 = (float)(i + 1) / (float)kSegments * (float)(2.0 * M_PI);
+		float ox0, oy0, ox1, oy1, ix0, iy0, ix1, iy1;
+		heart_point(t0, sx_outer, sy_outer, &ox0, &oy0);
+		heart_point(t1, sx_outer, sy_outer, &ox1, &oy1);
+		heart_point(t0, sx_inner, sy_inner, &ix0, &iy0);
+		heart_point(t1, sx_inner, sy_inner, &ix1, &iy1);
+		gs_vertex2f(ox0, oy0);
+		gs_vertex2f(ox1, oy1);
+		gs_vertex2f(ix1, iy1);
+		gs_vertex2f(ox0, oy0);
+		gs_vertex2f(ix1, iy1);
+		gs_vertex2f(ix0, iy0);
+	}
+	return gs_render_save();
+}
+
+static void ensure_heart_buffers(hr_source *ctx)
 {
 	const float aspect = std::max(0.4f, ctx->heart_aspect);
 	const float outline_pad = std::max(0.02f, ctx->outline_width);
+	const bool want_fill = ctx->heart_style != 1;
+	const bool want_ring = ctx->heart_style == 1 || ctx->heart_style == 2;
+
+	if (ctx->cached_heart_style == ctx->heart_style && ctx->cached_heart_size == ctx->heart_size &&
+	    ctx->cached_heart_aspect == aspect && ctx->cached_outline_width == outline_pad &&
+	    (!want_fill || ctx->heart_fill) && (!want_ring || ctx->heart_ring))
+		return;
+
+	destroy_heart_buffers(ctx);
+	if (want_fill)
+		ctx->heart_fill = build_heart_fill(ctx->heart_size, aspect);
+	if (want_ring)
+		ctx->heart_ring = build_heart_ring(ctx->heart_size, aspect, outline_pad);
+
+	ctx->cached_heart_size = ctx->heart_size;
+	ctx->cached_heart_aspect = aspect;
+	ctx->cached_outline_width = outline_pad;
+	ctx->cached_heart_style = ctx->heart_style;
+}
+
+static void draw_heart_buffer(gs_vertbuffer_t *buffer, uint32_t color)
+{
+	if (!buffer)
+		return;
+
+	gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
+	gs_eparam_t *color_param = gs_effect_get_param_by_name(solid, "color");
+	vec4 c;
+	vec4_from_color(&c, color);
+	gs_effect_set_vec4(color_param, &c);
+
+	while (gs_effect_loop(solid, "Solid")) {
+		gs_load_vertexbuffer(buffer);
+		gs_draw(GS_TRIS, 0, 0);
+	}
+	gs_load_vertexbuffer(nullptr);
+}
+
+static void draw_heart(hr_source *ctx, float cx, float cy, uint32_t fill_color, float pulse_scale)
+{
+	ensure_heart_buffers(ctx);
+
 	const uint32_t outline = ctx->outline_follow_zone ? fill_color : ctx->outline_color;
 
-	if (ctx->heart_style == 1) {
-		/* Outline only: outer ring, then punch transparent hole */
-		draw_heart_shape(cx, cy, ctx->heart_size, aspect, outline, pulse_scale * (1.0f + outline_pad));
-		gs_blend_state_push();
-		gs_blend_function(GS_BLEND_ZERO, GS_BLEND_ZERO);
-		draw_heart_shape(cx, cy, ctx->heart_size, aspect, 0x00000000,
-				 pulse_scale * std::max(0.45f, 1.0f - outline_pad * 0.35f));
-		gs_blend_state_pop();
-		return;
-	}
+	gs_matrix_push();
+	gs_matrix_translate3f(cx, cy, 0.0f);
+	gs_matrix_scale3f(pulse_scale, pulse_scale, 1.0f);
 
-	if (ctx->heart_style == 2) {
-		draw_heart_shape(cx, cy, ctx->heart_size, aspect, outline, pulse_scale * (1.0f + outline_pad));
-	}
+	if (ctx->heart_ring)
+		draw_heart_buffer(ctx->heart_ring, outline);
+	if (ctx->heart_fill)
+		draw_heart_buffer(ctx->heart_fill, fill_color);
 
-	draw_heart_shape(cx, cy, ctx->heart_size, aspect, fill_color, pulse_scale);
+	gs_matrix_pop();
 }
 
 static void refresh_device_list_property(obs_property_t *list, hr_source *ctx)
@@ -341,6 +410,11 @@ static void hr_destroy(void *data)
 		ctx->ble->disconnect();
 	if (ctx->text_source)
 		obs_source_release(ctx->text_source);
+
+	obs_enter_graphics();
+	destroy_heart_buffers(ctx);
+	obs_leave_graphics();
+
 	delete ctx;
 }
 
@@ -399,10 +473,13 @@ static void hr_update(void *data, obs_data_t *settings)
 	if (!new_name.empty())
 		obs_data_set_string(settings, "device_name", new_name.c_str());
 
-	if (!new_id.empty())
-		ctx->ble->connect(new_id);
-	else
-		ctx->ble->disconnect();
+	if (new_id != ctx->applied_device_id) {
+		ctx->applied_device_id = new_id;
+		if (!new_id.empty())
+			ctx->ble->connect(new_id);
+		else
+			ctx->ble->disconnect();
+	}
 }
 
 static uint32_t hr_width(void *data)
@@ -468,7 +545,7 @@ static obs_properties_t *hr_properties(void *data)
 	auto *ctx = static_cast<hr_source *>(data);
 	obs_properties_t *props = obs_properties_create();
 
-	obs_properties_add_button(props, "scan", obs_module_text("ScanDevices"), scan_clicked);
+	obs_properties_add_button2(props, "scan", obs_module_text("ScanDevices"), scan_clicked, ctx);
 
 	obs_property_t *list =
 		obs_properties_add_list(props, "device_id", obs_module_text("Device"), OBS_COMBO_TYPE_LIST,

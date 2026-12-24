@@ -37,12 +37,12 @@
 ## Требования (использование)
 
 - Windows 10/11 x64
-- OBS Studio
+- OBS Studio 32.2 или новее
 - Bluetooth-адаптер с поддержкой BLE
 
 ## Сборка из исходников
 
-Нужны Visual Studio 2022 (Desktop C++), CMake 3.28+, интернет при первой конфигурации (OBS SDK в `.deps`).
+Нужны Visual Studio 2026 (Desktop C++), Windows SDK 10.0.26100, CMake 3.28+, интернет при первой конфигурации (OBS SDK 32.2.2 в `.deps`).
 
 ```bat
 git clone https://github.com/Discrutans/obs-ble-hr.git

@@ -59,8 +59,8 @@ target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE
 target_compile_features(${CMAKE_PROJECT_NAME} PRIVATE cxx_std_20)
 
 if(OS_WINDOWS)
-  # C++/WinRT needs C++20 and conforming preprocessor on recent MSVC
-  target_compile_options(${CMAKE_PROJECT_NAME} PRIVATE /await /EHsc)
+  # C++/WinRT uses standard C++20 coroutines on current MSVC
+  target_compile_options(${CMAKE_PROJECT_NAME} PRIVATE /EHsc)
 endif()
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})

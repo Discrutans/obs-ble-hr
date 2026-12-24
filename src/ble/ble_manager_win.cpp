@@ -20,6 +20,7 @@
 #include <winrt/Windows.Storage.Streams.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <map>
 #include <queue>
@@ -111,6 +112,12 @@ struct BleHeartRateManager::Impl {
 	event_token connection_status_token{};
 	bool auto_reconnect = true;
 	std::chrono::steady_clock::time_point next_reconnect_attempt{};
+	int reconnect_delay_sec = 2;
+	int missed_scans = 0;
+	std::atomic<uint64_t> session{0};
+	std::atomic<bool> disconnect_pending{false};
+	std::mutex disconnect_mutex;
+	std::string disconnect_reason;
 
 	void set_state(ConnectionState state, const std::string &message)
 	{
@@ -138,8 +145,23 @@ struct BleHeartRateManager::Impl {
 			cb(value);
 	}
 
+	void request_disconnect(const std::string &reason, uint64_t expected_session)
+	{
+		if (expected_session != session.load(std::memory_order_relaxed))
+			return;
+
+		{
+			std::lock_guard<std::mutex> lock(disconnect_mutex);
+			disconnect_reason = reason;
+			disconnect_pending.store(true, std::memory_order_relaxed);
+		}
+		cv.notify_one();
+	}
+
 	void clear_gatt()
 	{
+		session.fetch_add(1, std::memory_order_relaxed);
+
 		if (hr_char && value_changed_token) {
 			try {
 				hr_char.ValueChanged(value_changed_token);
@@ -205,9 +227,22 @@ struct BleHeartRateManager::Impl {
 		cv.notify_one();
 	}
 
+	void schedule_reconnect(const std::string &reason)
+	{
+		int delay = 2;
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			delay = reconnect_delay_sec;
+			next_reconnect_attempt = std::chrono::steady_clock::now() + std::chrono::seconds(delay);
+			reconnect_delay_sec = std::min(reconnect_delay_sec * 2, 20);
+		}
+		set_state(ConnectionState::Disconnected, reason);
+	}
+
 	std::vector<DeviceInfo> do_scan(std::chrono::milliseconds duration)
 	{
 		std::map<uint64_t, DeviceInfo> found;
+		std::mutex found_mutex;
 
 		BluetoothLEAdvertisementWatcher watcher;
 		watcher.ScanningMode(BluetoothLEScanningMode::Active);
@@ -238,6 +273,7 @@ struct BleHeartRateManager::Impl {
 			info.name = name;
 			info.rssi = args.RawSignalStrengthInDBm();
 
+			std::lock_guard<std::mutex> lock(found_mutex);
 			found[args.BluetoothAddress()] = info;
 		});
 
@@ -247,9 +283,12 @@ struct BleHeartRateManager::Impl {
 		watcher.Received(token);
 
 		std::vector<DeviceInfo> results;
-		results.reserve(found.size());
-		for (auto &pair : found)
-			results.push_back(std::move(pair.second));
+		{
+			std::lock_guard<std::mutex> lock(found_mutex);
+			results.reserve(found.size());
+			for (auto &pair : found)
+				results.push_back(std::move(pair.second));
+		}
 
 		std::sort(results.begin(), results.end(), [](const DeviceInfo &a, const DeviceInfo &b) {
 			return a.rssi > b.rssi;
@@ -257,7 +296,42 @@ struct BleHeartRateManager::Impl {
 		return results;
 	}
 
-	bool subscribe_hr()
+	bool wait_for_advertisement(uint64_t address, std::chrono::milliseconds duration)
+	{
+		std::atomic<bool> seen{false};
+
+		BluetoothLEAdvertisementWatcher watcher;
+		watcher.ScanningMode(BluetoothLEScanningMode::Active);
+
+		auto token = watcher.Received([&](const BluetoothLEAdvertisementWatcher &,
+						  const BluetoothLEAdvertisementReceivedEventArgs &args) {
+			if (args.BluetoothAddress() == address)
+				seen.store(true, std::memory_order_relaxed);
+		});
+
+		watcher.Start();
+		const auto deadline = std::chrono::steady_clock::now() + duration;
+		while (!seen.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < deadline)
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		watcher.Stop();
+		watcher.Received(token);
+		return seen.load(std::memory_order_relaxed);
+	}
+
+	BluetoothLEDevice open_device(uint64_t address)
+	{
+		auto opened = BluetoothLEDevice::FromBluetoothAddressAsync(address).get();
+		if (opened)
+			return opened;
+
+		opened = BluetoothLEDevice::FromBluetoothAddressAsync(address, BluetoothAddressType::Public).get();
+		if (opened)
+			return opened;
+
+		return BluetoothLEDevice::FromBluetoothAddressAsync(address, BluetoothAddressType::Random).get();
+	}
+
+	bool subscribe_hr(uint64_t expected_session)
 	{
 		const auto status =
 			hr_char.WriteClientCharacteristicConfigurationDescriptorAsync(
@@ -269,7 +343,9 @@ struct BleHeartRateManager::Impl {
 		}
 
 		value_changed_token = hr_char.ValueChanged(
-			[this](const GattCharacteristic &, const GattValueChangedEventArgs &args) {
+			[this, expected_session](const GattCharacteristic &, const GattValueChangedEventArgs &args) {
+				if (expected_session != session.load(std::memory_order_relaxed))
+					return;
 				try {
 					DataReader reader = DataReader::FromBuffer(args.CharacteristicValue());
 					reader.ByteOrder(ByteOrder::LittleEndian);
@@ -287,6 +363,13 @@ struct BleHeartRateManager::Impl {
 
 	bool do_connect(const std::string &id)
 	{
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			if (device_id == id && device &&
+			    (conn_state == ConnectionState::Connected || conn_state == ConnectionState::Connecting))
+				return true;
+		}
+
 		clear_gatt();
 		set_state(ConnectionState::Connecting, id);
 
@@ -298,23 +381,33 @@ struct BleHeartRateManager::Impl {
 			return false;
 		}
 
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			device_id = id;
+			auto_reconnect = true;
+		}
+
 		try {
-			device = BluetoothLEDevice::FromBluetoothAddressAsync(address).get();
+			device = open_device(address);
 			if (!device) {
-				set_state(ConnectionState::Disconnected, "Device not found");
+				const bool should_scan = missed_scans < 2 || (missed_scans % 3) == 0;
+				if (should_scan) {
+					blog(LOG_INFO, "[ble-heart-rate] Device cache miss, scanning for %s", id.c_str());
+					wait_for_advertisement(address, std::chrono::milliseconds(2500));
+					device = open_device(address);
+				}
+				missed_scans++;
+			}
+			if (!device) {
+				schedule_reconnect("Device not found");
 				return false;
 			}
 
-			{
-				std::lock_guard<std::mutex> lock(mutex);
-				device_id = id;
-				auto_reconnect = true;
-			}
-
+			const uint64_t expected_session = session.load(std::memory_order_relaxed);
 			connection_status_token = device.ConnectionStatusChanged(
-				[this](const BluetoothLEDevice &sender, const IInspectable &) {
+				[this, expected_session](const BluetoothLEDevice &sender, const IInspectable &) {
 					if (sender.ConnectionStatus() == BluetoothConnectionStatus::Disconnected)
-						handle_disconnect("Link lost");
+						request_disconnect("Link lost", expected_session);
 				});
 
 			auto services_result =
@@ -322,7 +415,7 @@ struct BleHeartRateManager::Impl {
 			if (services_result.Status() != GattCommunicationStatus::Success ||
 			    services_result.Services().Size() == 0) {
 				clear_gatt();
-				set_state(ConnectionState::Disconnected, "Heart Rate service missing");
+				schedule_reconnect("Heart Rate service missing");
 				return false;
 			}
 
@@ -333,23 +426,28 @@ struct BleHeartRateManager::Impl {
 			if (chars_result.Status() != GattCommunicationStatus::Success ||
 			    chars_result.Characteristics().Size() == 0) {
 				clear_gatt();
-				set_state(ConnectionState::Disconnected, "HR Measurement missing");
+				schedule_reconnect("HR Measurement missing");
 				return false;
 			}
 
 			hr_char = chars_result.Characteristics().GetAt(0);
-			if (!subscribe_hr()) {
+			if (!subscribe_hr(expected_session)) {
 				clear_gatt();
-				set_state(ConnectionState::Disconnected, "Notify subscribe failed");
+				schedule_reconnect("Notify subscribe failed");
 				return false;
 			}
 
+			{
+				std::lock_guard<std::mutex> lock(mutex);
+				reconnect_delay_sec = 2;
+				missed_scans = 0;
+			}
 			set_state(ConnectionState::Connected, id);
 			return true;
 		} catch (const hresult_error &ex) {
 			clear_gatt();
 			const std::string msg = hstring_to_utf8(ex.message());
-			set_state(ConnectionState::Disconnected, msg.empty() ? "Connect failed" : msg);
+			schedule_reconnect(msg.empty() ? "Connect failed" : msg);
 			return false;
 		}
 	}
@@ -361,9 +459,25 @@ struct BleHeartRateManager::Impl {
 			auto_reconnect = allow_reconnect;
 			if (!allow_reconnect)
 				device_id.clear();
+			reconnect_delay_sec = 2;
+			missed_scans = 0;
 		}
+		disconnect_pending.store(false, std::memory_order_relaxed);
 		clear_gatt();
 		set_state(ConnectionState::Disconnected, allow_reconnect ? "Temporary disconnect" : "Disconnected");
+	}
+
+	void process_pending_disconnect()
+	{
+		std::string reason;
+		{
+			std::lock_guard<std::mutex> lock(disconnect_mutex);
+			if (!disconnect_pending.load(std::memory_order_relaxed))
+				return;
+			reason = disconnect_reason;
+			disconnect_pending.store(false, std::memory_order_relaxed);
+		}
+		handle_disconnect(reason);
 	}
 
 	void worker_main()
@@ -372,11 +486,22 @@ struct BleHeartRateManager::Impl {
 
 		while (true) {
 			Command cmd;
+			bool have_cmd = false;
 			{
 				std::unique_lock<std::mutex> lock(mutex);
-				cv.wait_for(lock, std::chrono::milliseconds(500),
-					    [this] { return !commands.empty() || !running; });
+				cv.wait_for(lock, std::chrono::milliseconds(500), [this] {
+					return !commands.empty() || !running ||
+					       disconnect_pending.load(std::memory_order_relaxed);
+				});
 
+				if (!running && commands.empty())
+					break;
+			}
+
+			process_pending_disconnect();
+
+			{
+				std::unique_lock<std::mutex> lock(mutex);
 				if (!running && commands.empty())
 					break;
 
@@ -389,14 +514,17 @@ struct BleHeartRateManager::Impl {
 						std::chrono::steady_clock::now() >= next_reconnect_attempt;
 					if (need_reconnect) {
 						cmd = {CommandType::Connect, device_id, {}};
-					} else {
-						continue;
+						have_cmd = true;
 					}
 				} else {
 					cmd = std::move(commands.front());
 					commands.pop();
+					have_cmd = true;
 				}
 			}
+
+			if (!have_cmd)
+				continue;
 
 			switch (cmd.type) {
 			case CommandType::Scan: {

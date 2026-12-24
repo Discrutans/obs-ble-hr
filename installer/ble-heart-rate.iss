@@ -3,7 +3,7 @@
 ; Requires dist\ble-heart-rate\ with bin\64bit\ and data\
 
 #define MyAppName "BLE Heart Rate (OBS)"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Discrutans"
 #define MyAppURL "https://github.com/Discrutans/obs-ble-hr"
 #define MyPluginName "ble-heart-rate"

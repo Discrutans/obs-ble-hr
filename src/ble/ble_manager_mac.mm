@@ -170,16 +170,29 @@ struct BleHeartRateManager::Impl {
 			return;
 		}
 
-		NSArray<CBPeripheral *> *known = [central retrievePeripheralsWithIdentifiers:@[uuid]];
-		if (known.count == 0) {
-			set_state(ConnectionState::Disconnected, "Device not found");
-			return;
-		}
-
 		{
 			std::lock_guard<std::mutex> lock(mutex);
 			device_id = id;
 			auto_reconnect = true;
+		}
+
+		NSArray<CBPeripheral *> *known = [central retrievePeripheralsWithIdentifiers:@[uuid]];
+		if (known.count == 0) {
+			CBUUID *hr = [CBUUID UUIDWithString:@"180D"];
+			[central scanForPeripheralsWithServices:@[hr] options:nil];
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+			while (std::chrono::steady_clock::now() < deadline) {
+				CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, true);
+				known = [central retrievePeripheralsWithIdentifiers:@[uuid]];
+				if (known.count > 0)
+					break;
+			}
+			[central stopScan];
+		}
+		if (known.count == 0) {
+			next_reconnect_attempt = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			set_state(ConnectionState::Disconnected, "Device not found");
+			return;
 		}
 
 		peripheral = known[0];
